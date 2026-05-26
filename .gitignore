@@ -16,7 +16,8 @@ dist
 *.log
 next-env.d.ts.bak
 
-*.venv
+*/.venv
+.venv/
 __pycache__/
 *.pyc
 *.pyo
