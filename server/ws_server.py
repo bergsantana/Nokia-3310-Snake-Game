@@ -1,25 +1,32 @@
-"""WebSocket server that wraps the Python `core.World`.
+"""WebSocket server that hosts a shared multiplayer `core.World`.
 
-Each client connection owns its own `World` instance. The server is
-authoritative: it runs the simulation tick on a fixed schedule and
-broadcasts state snapshots to the connected client. Commands flow in
-the other direction.
+All connected clients share one authoritative `World` instance and one
+scene state machine. The server assigns a player id (1..MAX_PLAYERS) on
+connect, spawns/removes snakes at the world level, aggregates inbound
+commands per tick and broadcasts a single state snapshot to everyone.
 
 Wire protocol (JSON):
 
 Client -> Server:
-    {"type": "command", "turn": "up"|"down"|"left"|"right"|null}
-    {"type": "command", "action": "start"}    # menu/game-over -> next scene
+    {"type": "command", "turn": "up"|"down"|"left"|"right"}
+    {"type": "command", "action": "start"}    # MENU -> PLAY, GAME_OVER -> MENU
 
 Server -> Client:
-    {"type": "init", "config": {...}}                  # once on connect
-    {"type": "state",                                  # every server tick
+    {"type": "init",
+     "your_player_id": int,
+     "max_players": int,
+     "config": {...}}                                      # once on connect
+
+    {"type": "state",                                      # every server tick
      "scene": "MENU"|"PLAY"|"GAME_OVER",
-     "snake": [[x, y], ...],
-     "food": [x, y] | null,
-     "score": int, "hi_score": int,
+     "snakes": {pid: [[x,y], ...], ...},
+     "alive":  {pid: bool, ...},
+     "scores": {pid: int, ...},
+     "food":   [x, y] | null,
+     "hi_score": int,
      "events": [str, ...],
      "game_over": bool,
+     "connected_players": [pid, ...],
      "tick_hz": float}
 """
 
@@ -58,55 +65,93 @@ _TURN_TO_COMMAND: dict[str, PlayerCommand] = {
 }
 
 
-class Session:
-    """Per-connection game state."""
+class GameRoom:
+    """A single shared world plus its connected clients."""
 
     def __init__(self) -> None:
         pg.init()  # safe under SDL dummy drivers.
         self.world = World()
         self.scene: SceneState = SceneState.MENU
         self.hi_score: int = 0
-        self.pending_turn: str | None = None
-        self.pending_start: bool = False
+
+        # pid -> websocket
+        self.connections: dict[int, WebSocketServerProtocol] = {}
+        # pid -> last requested turn ("up"/"down"/...), consumed on next tick
+        self.pending_turns: dict[int, str] = {}
+        # any client may request a scene advance; latched until next tick
+        self.start_requested: bool = False
+
+    # ------------------------------------------------------------------
+    # Connection lifecycle
+    # ------------------------------------------------------------------
+    def assign_player_id(self) -> int | None:
+        for pid in range(1, C.MAX_PLAYERS + 1):
+            if pid not in self.connections:
+                return pid
+        return None
+
+    def add_connection(
+        self, websocket: WebSocketServerProtocol
+    ) -> int | None:
+        pid = self.assign_player_id()
+        if pid is None:
+            return None
+        self.connections[pid] = websocket
+        return pid
+
+    def remove_connection(self, pid: int) -> None:
+        self.connections.pop(pid, None)
+        self.pending_turns.pop(pid, None)
+        # If a round is in progress, remove the snake too.
+        if self.scene is SceneState.PLAY:
+            self.world.remove_player(pid)
 
     # ------------------------------------------------------------------
     # Inbound
     # ------------------------------------------------------------------
-    def apply_message(self, message: dict[str, Any]) -> None:
+    def apply_message(self, pid: int, message: dict[str, Any]) -> None:
         if message.get("type") != "command":
             return
-        if "turn" in message:
-            turn = message.get("turn")
-            if isinstance(turn, str) and turn in _TURN_TO_COMMAND:
-                self.pending_turn = turn
+        turn = message.get("turn")
+        if isinstance(turn, str) and turn in _TURN_TO_COMMAND:
+            self.pending_turns[pid] = turn
         if message.get("action") == "start":
-            self.pending_start = True
+            self.start_requested = True
 
     # ------------------------------------------------------------------
     # Tick
     # ------------------------------------------------------------------
     def step(self, dt: float) -> None:
-        if self.pending_start:
-            self.pending_start = False
+        if self.start_requested:
+            self.start_requested = False
             self._advance_scene()
 
         if self.scene is SceneState.PLAY:
-            cmd = (
-                _TURN_TO_COMMAND[self.pending_turn]
-                if self.pending_turn is not None
-                else PlayerCommand()
-            )
-            self.pending_turn = None
-            self.world.update(dt, {C.LOCAL_PLAYER_ID: cmd})
+            commands: dict[int, PlayerCommand] = {}
+            for pid in self.world.snakes:
+                turn = self.pending_turns.pop(pid, None)
+                if turn is not None:
+                    commands[pid] = _TURN_TO_COMMAND[turn]
+            # Drop any pending turns for non-spawned pids.
+            self.pending_turns.clear()
+
+            self.world.update(dt, commands)
+
             if self.world.game_over:
-                score = self.world.scores.get(C.LOCAL_PLAYER_ID, 0)
-                if score > self.hi_score:
-                    self.hi_score = score
+                best = max(self.world.scores.values(), default=0)
+                if best > self.hi_score:
+                    self.hi_score = best
                 self.scene = SceneState.GAME_OVER
+        else:
+            # No simulation outside PLAY; discard any stray turn buffer.
+            self.pending_turns.clear()
 
     def _advance_scene(self) -> None:
         if self.scene is SceneState.MENU:
-            self.world.reset()
+            player_ids = sorted(self.connections.keys())
+            if not player_ids:
+                return
+            self.world.reset(player_ids)
             self.scene = SceneState.PLAY
         elif self.scene is SceneState.GAME_OVER:
             self.scene = SceneState.MENU
@@ -114,9 +159,11 @@ class Session:
     # ------------------------------------------------------------------
     # Outbound
     # ------------------------------------------------------------------
-    def init_payload(self) -> dict[str, Any]:
+    def init_payload(self, your_player_id: int) -> dict[str, Any]:
         return {
             "type": "init",
+            "your_player_id": your_player_id,
+            "max_players": C.MAX_PLAYERS,
             "config": {
                 "cols": C.COLS,
                 "rows": C.ROWS,
@@ -133,6 +180,9 @@ class Session:
                 "grid_line": list(C.GRID_LINE),
                 "tick_start_hz": C.TICK_START_HZ,
                 "tick_max_hz": C.TICK_MAX_HZ,
+                "player_colors": {
+                    str(pid): list(rgb) for pid, rgb in C.PLAYER_COLORS.items()
+                },
                 "events": {
                     "ate_food": C.EVENT_ATE_FOOD,
                     "snake_died": C.EVENT_SNAKE_DIED,
@@ -142,41 +192,61 @@ class Session:
         }
 
     def state_payload(self) -> dict[str, Any]:
-        snake = self.world.snakes.get(C.LOCAL_PLAYER_ID)
+        snakes_out: dict[str, list[list[int]]] = {}
+        alive_out: dict[str, bool] = {}
+        for pid, snake in self.world.snakes.items():
+            snakes_out[str(pid)] = [list(c) for c in snake.iter_cells()]
+            alive_out[str(pid)] = bool(snake.alive)
+        scores_out = {str(pid): s for pid, s in self.world.scores.items()}
         food = self.world.food
         return {
             "type": "state",
             "scene": self.scene.name,
-            "snake": [list(c) for c in snake.iter_cells()] if snake else [],
+            "snakes": snakes_out,
+            "alive": alive_out,
+            "scores": scores_out,
             "food": list(food.cell) if food else None,
-            "score": self.world.scores.get(C.LOCAL_PLAYER_ID, 0),
             "hi_score": self.hi_score,
             "events": list(self.world.events),
             "game_over": self.world.game_over,
+            "connected_players": sorted(self.connections.keys()),
             "tick_hz": self.world.tick_hz,
         }
 
 
-async def _recv_loop(websocket: WebSocketServerProtocol, session: Session) -> None:
+async def _broadcast(room: GameRoom, payload: dict[str, Any]) -> None:
+    if not room.connections:
+        return
+    data = json.dumps(payload)
+    stale: list[int] = []
+    for pid, ws in room.connections.items():
+        try:
+            await ws.send(data)
+        except websockets.ConnectionClosed:
+            stale.append(pid)
+    for pid in stale:
+        room.remove_connection(pid)
+
+
+async def _recv_loop(
+    room: GameRoom, pid: int, websocket: WebSocketServerProtocol
+) -> None:
     async for raw in websocket:
         try:
             message = json.loads(raw)
         except (TypeError, json.JSONDecodeError):
             continue
         if isinstance(message, dict):
-            session.apply_message(message)
+            room.apply_message(pid, message)
 
 
-async def _tick_loop(websocket: WebSocketServerProtocol, session: Session) -> None:
+async def _tick_loop(room: GameRoom) -> None:
     loop = asyncio.get_running_loop()
     next_tick = loop.time()
     while True:
         next_tick += SERVER_TICK_DT
-        session.step(SERVER_TICK_DT)
-        try:
-            await websocket.send(json.dumps(session.state_payload()))
-        except websockets.ConnectionClosed:
-            return
+        room.step(SERVER_TICK_DT)
+        await _broadcast(room, room.state_payload())
         delay = next_tick - loop.time()
         if delay > 0:
             await asyncio.sleep(delay)
@@ -185,24 +255,40 @@ async def _tick_loop(websocket: WebSocketServerProtocol, session: Session) -> No
             next_tick = loop.time()
 
 
-async def handler(websocket: WebSocketServerProtocol) -> None:
-    peer = getattr(websocket, "remote_address", None)
-    log.info("client connected: %s", peer)
-    session = Session()
-    try:
-        await websocket.send(json.dumps(session.init_payload()))
-        await asyncio.gather(
-            _recv_loop(websocket, session),
-            _tick_loop(websocket, session),
-        )
-    except websockets.ConnectionClosed:
-        pass
-    finally:
-        log.info("client disconnected: %s", peer)
+def make_handler(room: GameRoom):
+    async def handler(websocket: WebSocketServerProtocol) -> None:
+        peer = getattr(websocket, "remote_address", None)
+        pid = room.add_connection(websocket)
+        if pid is None:
+            log.info("rejecting %s: room full", peer)
+            try:
+                await websocket.send(
+                    json.dumps({"type": "error", "reason": "room_full"})
+                )
+                await websocket.close(code=1013, reason="room full")
+            except websockets.ConnectionClosed:
+                pass
+            return
+        log.info("client connected: %s as player %d", peer, pid)
+        try:
+            await websocket.send(json.dumps(room.init_payload(pid)))
+            await _recv_loop(room, pid, websocket)
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            room.remove_connection(pid)
+            log.info("client disconnected: %s (player %d)", peer, pid)
+
+    return handler
 
 
 async def serve(host: str = "0.0.0.0", port: int = 8765) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     log.info("Snake WebSocket server listening on ws://%s:%d", host, port)
-    async with websockets.serve(handler, host, port):
-        await asyncio.Future()  # run forever
+    room = GameRoom()
+    tick_task = asyncio.create_task(_tick_loop(room))
+    try:
+        async with websockets.serve(make_handler(room), host, port):
+            await asyncio.Future()  # run forever
+    finally:
+        tick_task.cancel()

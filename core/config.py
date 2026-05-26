@@ -35,6 +35,18 @@ ROWS = (HEIGHT - HUD_HEIGHT) // CELL_SIZE
 MAX_PLAYERS = 4
 LOCAL_PLAYER_ID = 1
 
+# Per-slot spawn position (head cell) and initial direction.
+# Computed below once COLS/ROWS are known.
+
+# Per-slot RGB color (used by the React client for multiplayer rendering;
+# the local pygame renderer always uses LCD_FG for player 1).
+PLAYER_COLORS: dict[int, tuple[int, int, int]] = {
+    1: (15, 56, 15),    # dark olive (classic LCD_FG)
+    2: (130, 40, 40),   # red
+    3: (40, 60, 130),   # blue
+    4: (140, 110, 20),  # amber
+}
+
 # ---------------------------------------------------------------------------
 # Simulation tick (decoupled from FPS)
 # ---------------------------------------------------------------------------
@@ -50,6 +62,15 @@ START_LENGTH = 4
 START_DIRECTION = (1, 0)  # facing right
 START_HEAD_CELL = (COLS // 4, ROWS // 2)
 WALL_WRAP = False  # authentic Nokia: walls kill
+
+# Per-slot (head_cell, direction) used when spawning multiple players.
+# Slot 1 matches the single-player defaults above for back-compat.
+START_POSITIONS: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {
+    1: ((COLS // 4, ROWS // 2), (1, 0)),     # left, facing right
+    2: ((3 * COLS // 4, ROWS // 2), (-1, 0)),  # right, facing left
+    3: ((COLS // 2, ROWS // 4), (0, 1)),     # top, facing down
+    4: ((COLS // 2, 3 * ROWS // 4), (0, -1)),  # bottom, facing up
+}
 
 # ---------------------------------------------------------------------------
 # Colors (Nokia LCD palette)

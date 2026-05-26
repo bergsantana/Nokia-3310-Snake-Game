@@ -8,12 +8,14 @@ import type {
   StateMessage,
 } from "./protocol";
 
-export type ConnectionStatus = "connecting" | "open" | "closed";
+export type ConnectionStatus = "connecting" | "open" | "closed" | "rejected";
 
 export interface SnakeConnection {
   status: ConnectionStatus;
   config: ServerConfig | null;
   state: StateMessage | null;
+  yourPlayerId: number | null;
+  error: string | null;
   send: (message: ClientMessage) => void;
 }
 
@@ -21,10 +23,13 @@ export function useSnakeServer(url: string): SnakeConnection {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [state, setState] = useState<StateMessage | null>(null);
+  const [yourPlayerId, setYourPlayerId] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    let rejected = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
@@ -42,11 +47,16 @@ export function useSnakeServer(url: string): SnakeConnection {
         if (cancelled) return;
         try {
           const message = JSON.parse(event.data) as ServerMessage;
-          console.log("Received message:", message);
           if (message.type === "init") {
             setConfig(message.config);
+            setYourPlayerId(message.your_player_id);
+            setError(null);
           } else if (message.type === "state") {
             setState(message);
+          } else if (message.type === "error") {
+            setError(message.reason);
+            setStatus("rejected");
+            rejected = true;
           }
         } catch {
           /* ignore malformed frames */
@@ -55,8 +65,9 @@ export function useSnakeServer(url: string): SnakeConnection {
 
       ws.onclose = () => {
         if (cancelled) return;
-        setStatus("closed");
         socketRef.current = null;
+        if (rejected) return; // do not reconnect after server rejection
+        setStatus("closed");
         retryTimer = setTimeout(connect, 1500);
       };
 
@@ -82,5 +93,5 @@ export function useSnakeServer(url: string): SnakeConnection {
     }
   };
 
-  return { status, config, state, send };
+  return { status, config, state, yourPlayerId, error, send };
 }

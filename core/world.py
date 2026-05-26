@@ -49,7 +49,8 @@ class World:
     def begin_frame(self) -> None:
         self.events.clear()
 
-    def reset(self) -> None:
+    def reset(self, player_ids: list[PlayerId] | None = None) -> None:
+        """Reset the world. If `player_ids` is None, spawns only the local player."""
         self.snakes.clear()
         self.scores.clear()
         self.alive.clear()
@@ -60,20 +61,34 @@ class World:
         self.events.clear()
         self.game_over = False
 
-        self.spawn_player(C.LOCAL_PLAYER_ID)
+        if player_ids is None:
+            player_ids = [C.LOCAL_PLAYER_ID]
+        for pid in player_ids:
+            self.spawn_player(pid)
         self.spawn_food()
 
     def spawn_player(self, player_id: PlayerId) -> None:
+        head, direction = C.START_POSITIONS.get(
+            player_id, (C.START_HEAD_CELL, C.START_DIRECTION)
+        )
         snake = Snake(
             player_id=player_id,
-            start_head=C.START_HEAD_CELL,
-            start_dir=C.START_DIRECTION,
+            start_head=head,
+            start_dir=direction,
             start_length=C.START_LENGTH,
         )
         self.snakes[player_id] = snake
         self.scores[player_id] = 0
         self.alive[player_id] = True
         self.all_sprites.add(snake)
+
+    def remove_player(self, player_id: PlayerId) -> None:
+        """Remove a player entirely (used when a client disconnects)."""
+        snake = self.snakes.pop(player_id, None)
+        if snake is not None:
+            self.all_sprites.remove(snake)
+        self.scores.pop(player_id, None)
+        self.alive.pop(player_id, None)
 
     def spawn_food(self) -> None:
         occupied: set[Cell] = set()
@@ -153,8 +168,12 @@ class World:
 
         self._maybe_speed_up()
 
-        if self.snakes and all(not s.alive for s in self.snakes.values()):
-            if not self.game_over:
+        if self.snakes:
+            alive_count = sum(1 for s in self.snakes.values() if s.alive)
+            # Deathmatch: with 2+ players the round ends when one is left.
+            # Solo: the round ends only when the lone snake dies.
+            threshold = 1 if len(self.snakes) >= 2 else 0
+            if alive_count <= threshold and not self.game_over:
                 self.game_over = True
                 self.events.append(C.EVENT_GAME_OVER)
 
