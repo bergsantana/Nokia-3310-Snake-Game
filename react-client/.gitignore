@@ -1,0 +1,17 @@
+# Next.js client envs
+.env*.local
+
+# dependencies
+node_modules
+.pnp
+.pnp.*
+
+# build
+.next
+out
+dist
+
+# misc
+.DS_Store
+*.log
+next-env.d.ts.bak
